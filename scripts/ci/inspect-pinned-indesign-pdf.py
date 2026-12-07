@@ -121,6 +121,16 @@ def inspect(pdf: Path) -> None:
         for line in lines[:16]:
             # Public CC0-authorized fixture only, never a user document.
             print("SHIVA_IND_CANDIDATE_ORACLE=" + repr(line[:120]), flush=True)
+    # Independent painted word coordinates: compare with the raw PDF text
+    # operators in the Rust QA. This is not a new text-normalization oracle.
+    from xml.etree import ElementTree
+    bbox = checked(["pdftotext", "-enc", "UTF-8", "-bbox", str(pdf), "-"])
+    words = ElementTree.fromstring(bbox).findall(".//{*}word")
+    if len(words) > 1024:
+        raise ValueError("fixture bbox word budget exceeded")
+    for word in words:
+        coordinates = tuple(float(word.attrib[key]) for key in ("xMin", "yMin", "xMax", "yMax"))
+        print(f"SHIVA_IND_POPPLER_BBOX={coordinates};{(word.text or '')[:120]!r}", flush=True)
     print("SHIVA_IND_ADMISSION=blocked_pending_fixed_text_oracle_and_cross_platform_Shiva", flush=True)
 
 

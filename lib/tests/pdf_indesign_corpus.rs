@@ -68,6 +68,27 @@ fn genuine_indesign_pdf_retains_complete_source_phrases_in_order() {
         .expect("PDF source cannot pass the independent page-tree parser");
     assert_eq!(pdf.get_pages().len(), 1, "InDesign source has exactly one page");
 
+    // Inspect source positioning, not just the broken rendered text.
+    // These are public, pinned fixture bytes; the library never logs them.
+    let page_id = *pdf.get_pages().values().next().unwrap();
+    let raw = pdf.get_page_content(page_id).expect("fixture content");
+    assert!(raw.len() <= 256 * 1024, "fixture operator budget");
+    let ops = lopdf::content::Content::decode(&raw).expect("fixture operators");
+    assert!(ops.operations.len() <= 20_000, "fixture operation count");
+    let mut emitted = 0usize;
+    for (i, op) in ops.operations.iter().enumerate() {
+        if matches!(op.operator.as_str(),
+            "q" | "Q" | "cm" | "BT" | "ET" | "Tf" | "Tm" | "Td" |
+            "TD" | "T*" | "Tj" | "TJ" | "'" | "\"" | "Tc" | "Tw" |
+            "Tz" | "Ts" | "TL" | "Tr" | "Do")
+        {
+            emitted += 1;
+            assert!(emitted <= 2048, "fixture trace budget");
+            let operands: String = format!("{:?}", op.operands).chars().take(360).collect();
+            println!("SHIVA_IND_SOURCE_OP={i};{};{operands}", op.operator);
+        }
+    }
+
     // Success is not allowed to mean an empty document or missing text:
     // every complete source phrase must appear once and in page-content order.
     let parsed = Transformer::parse(&input)
