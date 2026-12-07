@@ -73,6 +73,17 @@ fn genuine_indesign_pdf_retains_complete_source_phrases_in_order() {
     let parsed = Transformer::parse(&input)
         .expect("Shiva must not silently produce an incomplete real PDF result");
     let text = flattened_document(&parsed);
+    // Only the pinned, openly licensed public QA fixture is logged here.
+    // A bounded escaped projection reveals whether the missing phrase is
+    // caused by glyph loss, segmentation, separators or order. The strict
+    // oracle below remains unchanged. Never add this logging to the parser.
+    assert!(text.len() <= 16_384, "unexpectedly large public fixture projection");
+    println!("SHIVA_IND_NATIVE_TEXT={text:?}");
+    for (number, band) in parsed.bands.iter().enumerate() {
+        for (index, element) in band.elements().iter().enumerate() {
+            println!("SHIVA_IND_NATIVE_ELEMENT={number}:{index}:{element:?}");
+        }
+    }
     assert!(!text.contains('\u{fffd}'), "unmapped glyph replacement is not Complete");
     let mut previous_end = 0;
     for phrase in REQUIRED_TEXT_IN_SOURCE_ORDER {
