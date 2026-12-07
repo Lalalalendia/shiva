@@ -71,7 +71,8 @@ fn genuine_indesign_pdf_retains_complete_source_phrases_in_order() {
     // Inspect source positioning, not just the broken rendered text.
     // These are public, pinned fixture bytes; the library never logs them.
     let page_id = *pdf.get_pages().values().next().unwrap();
-    let raw = pdf.get_page_content(page_id).expect("fixture content");
+    let raw = pdf.get_page_content(page_id);
+    assert!(!raw.is_empty(), "fixture content must be available");
     assert!(raw.len() <= 256 * 1024, "fixture operator budget");
     let ops = lopdf::content::Content::decode(&raw).expect("fixture operators");
     assert!(ops.operations.len() <= 20_000, "fixture operation count");
