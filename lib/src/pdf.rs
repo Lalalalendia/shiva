@@ -13,6 +13,11 @@ use typst::{eval::Tracer, foundations::Smart};
 
 pub struct Transformer;
 
+// Explicitly provisional native extraction; no implicit Complete verdict.
+mod fidelity;
+pub use fidelity::{PdfExtractionReport, PdfFidelityIssue, PdfFidelityStatus, PdfPageFidelity};
+
+
 // Standalone library QA limits, not permission to enable PDF in the worker.
 // Per-stream and page limits are supplemented below with cumulative page,
 // text, operation and element limits. Process CPU, actual RSS and all PDF
@@ -22,8 +27,15 @@ const MAX_DECOMPRESSED_STREAM: usize = 8 * 1024 * 1024;
 const MAX_TOUNICODE_CMAP: usize = 1024 * 1024;
 const MAX_PDF_PAGES: usize = 1024;
 
-impl TransformerTrait for Transformer {
-    fn parse(document: &Bytes) -> anyhow::Result<Document> {
+impl Transformer {
+    /// Extract native PDF text plus a conservative, bounded fidelity report.
+    ///
+    /// This API never returns "Complete": even a well-formed /ToUnicode map
+    /// can disagree with painted glyphs. A PDF with unprocessed XObjects is
+    /// Partial; any other parsed PDF still NeedsReview until a separate,
+    /// independent visual-fidelity gate exists. The report contains no raw
+    /// private source text, xobject names or path data.
+    pub fn parse_with_diagnostics(document: &Bytes) -> anyhow::Result<PdfExtractionReport> {
         let mut elements: Vec<Element> = Vec::new();
         let mut budget = PdfBudget::default();
         anyhow::ensure!(
@@ -34,13 +46,22 @@ impl TransformerTrait for Transformer {
             document,
             LoadOptions::with_max_decompressed_size(MAX_DECOMPRESSED_STREAM),
         )?;
-        // A lenient get_pages() traversal can skip corrupt subtrees silently.
-        // Validate the exact graph once and extract only this ordered snapshot.
+        // Use exactly the validated page tree and per-page budget of the
+        // existing trusted-library path, not a second lenient extraction.
         let verified_pages = page_tree::validate_page_tree(&pdf_document)?;
-        for page_id in verified_pages {
-            parse_page(page_id, &pdf_document, &mut elements, &mut budget)?;
+        let mut pages = Vec::with_capacity(verified_pages.len());
+        for (index, page_id) in verified_pages.into_iter().enumerate() {
+            let mut fidelity = PdfPageFidelity::unverified(index + 1);
+            parse_page(page_id, &pdf_document, &mut elements, &mut budget, &mut fidelity)?;
+            pages.push(fidelity);
         }
-        Ok(Document::new(elements))
+        Ok(PdfExtractionReport::new(Document::new(elements), pages))
+    }
+}
+
+impl TransformerTrait for Transformer {
+    fn parse(document: &Bytes) -> anyhow::Result<Document> {
+        Ok(Self::parse_with_diagnostics(document)?.document)
     }
     fn generate(document: &Document) -> anyhow::Result<Bytes> {
         let (text, img_map) = crate::typst::generate_document(document)?;
@@ -202,6 +223,7 @@ fn parse_page(
     pdf_document: &PdfDocument,
     elements: &mut Vec<Element>,
     budget: &mut PdfBudget,
+    fidelity: &mut PdfPageFidelity,
 ) -> anyhow::Result<()> {
     fn collect_text(
         text: &mut String,
@@ -246,6 +268,16 @@ fn parse_page(
         Ok(())
     }
 
+    // PDF line movement operators are explicit boundaries in the painted
+    // text sequence. Keep the byte/text budget on every emitted separator.
+    fn line_boundary(text: &mut String, budget: &mut PdfBudget) -> anyhow::Result<()> {
+        if !text.is_empty() && !text.ends_with('\n') {
+            budget.text(1)?;
+            text.push('\n');
+        }
+        Ok(())
+    }
+
     let mut text = String::new();
     let fonts = pdf_document.get_page_fonts(page_id)?;
     anyhow::ensure!(fonts.len() <= 64, "PDF per-page font count budget exceeded");
@@ -273,6 +305,16 @@ fn parse_page(
     let mut current_encoding = None;
     for operation in &content.operations {
         match operation.operator.as_ref() {
+            // Do can invoke arbitrarily nested Forms or raster content; this
+            // parser does not currently traverse them. Never call it Complete.
+            "Do" => fidelity.mark(PdfFidelityIssue::UnprocessedXObject),
+            // Tr=3 selects invisible rendering. It can be a valid OCR layer,
+            // so record it for review rather than silently deleting text.
+            "Tr" => {
+                if matches!(operation.operands.first(), Some(Object::Integer(3))) {
+                    fidelity.mark(PdfFidelityIssue::InvisibleTextRenderModeObserved);
+                }
+            }
             "Tm" => {
                 budget.elements(if elements.is_empty() { 2 } else { 1 })?;
                 let item = Text { text: std::mem::take(&mut text), size: 8 };
@@ -294,6 +336,56 @@ fn parse_page(
                 let encoding = current_encoding
                     .ok_or_else(|| anyhow::anyhow!("PDF text without a usable font"))?;
                 collect_text(&mut text, encoding, &operation.operands, budget, 0)?;
+            }
+            "Td" | "TD" => {
+                // Moving vertically starts a new visible line. A purely
+                // horizontal offset cannot establish a safe word boundary
+                // without font metrics, so do not infer one here.
+                anyhow::ensure!(
+                    operation.operands.len() == 2
+                        && operation.operands.iter().all(|value|
+                            matches!(value, Object::Integer(_) | Object::Real(_))),
+                    "PDF Td/TD expects two numeric text-position operands"
+                );
+                let vertical_move = match &operation.operands[1] {
+                    Object::Integer(value) => *value != 0,
+                    Object::Real(value) => *value != 0.0,
+                    _ => unreachable!("validated numeric text position"),
+                };
+                if vertical_move {
+                    line_boundary(&mut text, budget)?;
+                }
+            }
+            "T*" => {
+                anyhow::ensure!(operation.operands.is_empty(), "PDF T* takes no operands");
+                line_boundary(&mut text, budget)?;
+            }
+            "'" | "\"" => {
+                // PDF quote prints a string after moving to the next text
+                // line. Double quote additionally sets character/word
+                // spacing; those numbers are not text glyphs.
+                let expected = if operation.operator == "'" { 1 } else { 3 };
+                anyhow::ensure!(
+                    operation.operands.len() == expected,
+                    "PDF quote text operator has incorrect operand count"
+                );
+                if expected == 3 {
+                    anyhow::ensure!(
+                        operation.operands[..2].iter().all(|value|
+                            matches!(value, Object::Integer(_) | Object::Real(_))),
+                        "PDF double quote text spacing operands must be numeric"
+                    );
+                }
+                let operand = operation.operands.last()
+                    .ok_or(ParserError::Common)?;
+                anyhow::ensure!(
+                    matches!(operand, Object::String(_, _)),
+                    "PDF quote requires a text string operand"
+                );
+                let encoding = current_encoding
+                    .ok_or_else(|| anyhow::anyhow!("PDF quoted text without a usable font"))?;
+                line_boundary(&mut text, budget)?;
+                collect_text(&mut text, encoding, std::slice::from_ref(operand), budget, 0)?;
             }
             "ET" => {
                 if !text.ends_with('\n') {
